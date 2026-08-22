@@ -819,8 +819,15 @@ impl TranscriptionManager {
             return;
         }
 
+        let settings = get_settings(&self.app_handle);
         let reload_pending = self.reload_model_on_next_use.load(Ordering::Acquire);
-        if !reload_pending && self.is_model_loaded() {
+        let current = self.current_model_id.lock().unwrap().clone();
+        // Skip only when the loaded model IS the selected one. The app
+        // preloads the store default at boot, and a prior session can leave
+        // a different model resident (e.g. when its recording produced no
+        // audio and the immediate-unload path was skipped), so "something is
+        // loaded" must not shadow a session's `--model` override.
+        if !reload_pending && current.as_deref() == Some(settings.selected_model.as_str()) {
             return;
         }
 
