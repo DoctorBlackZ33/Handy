@@ -529,7 +529,14 @@ impl AudioRecorder {
         let default_config = device.default_input_config()?;
         let target_rate = default_config.sample_rate();
 
-        // Try to find the best sample format at the device's default rate
+        // The ALSA PipeWire PCM advertises F32, but its F32 callback path can
+        // deliver zero-valued samples on this host while the native S16 path
+        // carries the microphone signal. Prefer I16 for this virtual device;
+        // cpal converts it to f32 in build_stream.
+        let prefer_i16_pipewire = device
+            .name()
+            .map(|name| name == "pipewire")
+            .unwrap_or(false);
         let supported_configs = match device.supported_input_configs() {
             Ok(configs) => configs,
             Err(e) => {
@@ -543,15 +550,27 @@ impl AudioRecorder {
             if config_range.min_sample_rate() <= target_rate
                 && config_range.max_sample_rate() >= target_rate
             {
-                match best_config {
+                match &best_config {
                     None => best_config = Some(config_range),
-                    Some(ref current) => {
-                        // Prioritize F32 > I16 > I32 > others
-                        let score = |fmt: cpal::SampleFormat| match fmt {
-                            cpal::SampleFormat::F32 => 4,
-                            cpal::SampleFormat::I16 => 3,
-                            cpal::SampleFormat::I32 => 2,
-                            _ => 1,
+                    Some(current) => {
+                        let score = |fmt: cpal::SampleFormat| {
+                            if prefer_i16_pipewire {
+                                // PipeWire's ALSA PCM is natively S16.
+                                match fmt {
+                                    cpal::SampleFormat::I16 => 4,
+                                    cpal::SampleFormat::F32 => 3,
+                                    cpal::SampleFormat::I32 => 2,
+                                    _ => 1,
+                                }
+                            } else {
+                                // Prioritize F32 > I16 > I32 > others.
+                                match fmt {
+                                    cpal::SampleFormat::F32 => 4,
+                                    cpal::SampleFormat::I16 => 3,
+                                    cpal::SampleFormat::I32 => 2,
+                                    _ => 1,
+                                }
+                            }
                         };
 
                         if score(config_range.sample_format()) > score(current.sample_format()) {
@@ -560,6 +579,14 @@ impl AudioRecorder {
                     }
                 }
             }
+        }
+
+        if prefer_i16_pipewire
+            && best_config
+                .as_ref()
+                .is_some_and(|config| config.sample_format() == cpal::SampleFormat::I16)
+        {
+            log::debug!("Using I16 capture config for ALSA PipeWire device");
         }
 
         if let Some(config) = best_config {
