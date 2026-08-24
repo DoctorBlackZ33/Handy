@@ -53,6 +53,21 @@ pub struct CliArgs {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Microphone name for one interactive Dictation Session start. The value
+    /// is matched against the cpal device name; "default" clears the pin.
+    #[arg(long)]
+    pub microphone: Option<String>,
+
+    /// Accelerator for one interactive Dictation Session start: "gpu" or
+    /// "cpu". Used by external launchers to avoid stale in-process settings.
+    #[arg(long, value_name = "ACCELERATOR")]
+    pub accelerator: Option<String>,
+
+    /// Exact transcribe-cpp device key for one interactive start, serialized
+    /// as ["vulkan","id","0000:03:00.0"]. Pass "none" with CPU.
+    #[arg(long, value_name = "JSON")]
+    pub gpu_device: Option<String>,
+
     /// Hard-select the compute device for --transcribe-file by its registry
     /// index (see --list-devices). Omit to use the persisted accelerator
     /// setting. transcribe-cpp (whisper-family) models only.
@@ -113,6 +128,9 @@ impl CliArgs {
                 || args.list_devices
                 || args.list_models
                 || args.model.is_some()
+                || args.microphone.is_some()
+                || args.accelerator.is_some()
+                || args.gpu_device.is_some()
                 || args.device_index.is_some()
                 || args.repeat.is_some()
                 || args.json)
@@ -126,6 +144,18 @@ impl CliArgs {
             return Err(Self::command().error(
                 ErrorKind::MissingRequiredArgument,
                 "--model requires --transcribe-file, --toggle-transcription, or --toggle-post-process",
+            ));
+        }
+        if args.microphone.is_some() && !has_start {
+            return Err(Self::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "--microphone requires --toggle-transcription or --toggle-post-process",
+            ));
+        }
+        if (args.accelerator.is_some() || args.gpu_device.is_some()) && !has_start {
+            return Err(Self::command().error(
+                ErrorKind::MissingRequiredArgument,
+                "--accelerator/--gpu-device require --toggle-transcription or --toggle-post-process",
             ));
         }
         Ok(args)
@@ -178,6 +208,53 @@ pub fn model_from_argv<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Opti
     None
 }
 
+/// Read `--microphone` from forwarded single-instance argv (already clap-validated
+/// in the sending process).
+pub fn microphone_from_argv<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<String> {
+    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a.strip_prefix("--microphone=") {
+            return Some(rest.to_string());
+        }
+        if a == "--microphone" {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn string_option_from_argv<S: AsRef<str>>(
+    args: impl IntoIterator<Item = S>,
+    flag: &str,
+) -> Option<String> {
+    let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    let equals_prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a.strip_prefix(&equals_prefix) {
+            return Some(rest.to_string());
+        }
+        if a == flag {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Read `--accelerator` from forwarded single-instance argv.
+pub fn accelerator_from_argv<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<String> {
+    string_option_from_argv(args, "--accelerator")
+}
+
+/// Read `--gpu-device` from forwarded single-instance argv.
+pub fn gpu_device_from_argv<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<String> {
+    string_option_from_argv(args, "--gpu-device")
+}
 
 #[cfg(test)]
 mod tests {
@@ -292,7 +369,10 @@ mod tests {
             "--lookahead",
             "fast",
         ]));
-        assert!(!live_insertion_from_argv(["handy", "--toggle-transcription"]));
+        assert!(!live_insertion_from_argv([
+            "handy",
+            "--toggle-transcription"
+        ]));
         assert!(!live_insertion_from_argv([
             "handy",
             "--toggle-transcription",
@@ -344,5 +424,83 @@ mod tests {
             Some("nemotron".to_string())
         );
         assert_eq!(model_from_argv(["handy", "--toggle-transcription"]), None);
+    }
+    #[test]
+    fn microphone_without_start_is_usage_error() {
+        assert!(parse(&["--microphone", "Razer Seiren Elite"]).is_err());
+    }
+
+    #[test]
+    fn toggle_transcription_accepts_microphone() {
+        let args = parse(&[
+            "--toggle-transcription",
+            "--microphone",
+            "Razer Seiren Elite",
+        ])
+        .unwrap();
+        assert_eq!(args.microphone.as_deref(), Some("Razer Seiren Elite"));
+    }
+
+    #[test]
+    fn microphone_from_forwarded_argv() {
+        assert_eq!(
+            microphone_from_argv([
+                "handy",
+                "--toggle-transcription",
+                "--microphone",
+                "Razer Seiren Elite",
+            ]),
+            Some("Razer Seiren Elite".to_string())
+        );
+        assert_eq!(
+            microphone_from_argv([
+                "handy",
+                "--toggle-transcription",
+                "--microphone=Razer Seiren Elite",
+            ]),
+            Some("Razer Seiren Elite".to_string())
+        );
+        assert_eq!(
+            microphone_from_argv(["handy", "--toggle-transcription"]),
+            None
+        );
+    }
+    #[test]
+    fn accelerator_without_start_is_usage_error() {
+        assert!(parse(&["--accelerator", "cpu"]).is_err());
+        assert!(parse(&["--gpu-device", "[\"vulkan\",\"id\",\"0000:03:00.0\"]"]).is_err());
+    }
+
+    #[test]
+    fn toggle_transcription_accepts_accelerator_policy() {
+        let args = parse(&[
+            "--toggle-transcription",
+            "--accelerator",
+            "gpu",
+            "--gpu-device",
+            "[\"vulkan\",\"id\",\"0000:03:00.0\"]",
+        ])
+        .unwrap();
+        assert_eq!(args.accelerator.as_deref(), Some("gpu"));
+        assert_eq!(
+            args.gpu_device.as_deref(),
+            Some("[\"vulkan\",\"id\",\"0000:03:00.0\"]")
+        );
+    }
+
+    #[test]
+    fn accelerator_policy_from_forwarded_argv() {
+        assert_eq!(
+            accelerator_from_argv(["handy", "--toggle-transcription", "--accelerator", "cpu"]),
+            Some("cpu".to_string())
+        );
+        assert_eq!(
+            gpu_device_from_argv([
+                "handy",
+                "--toggle-transcription",
+                "--gpu-device=[\"vulkan\",\"id\",\"0000:03:00.0\"]",
+            ]),
+            Some("[\"vulkan\",\"id\",\"0000:03:00.0\"]".to_string())
+        );
     }
 }

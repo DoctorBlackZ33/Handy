@@ -828,6 +828,9 @@ pub fn run(cli_args: CliArgs) {
                     crate::live_insertion::SessionStartOverrides {
                         lookahead: crate::cli::lookahead_from_argv(argv.clone()),
                         model_id: crate::cli::model_from_argv(argv.clone()),
+                        microphone: crate::cli::microphone_from_argv(argv.clone()),
+                        accelerator: crate::cli::accelerator_from_argv(argv.clone()),
+                        gpu_device: crate::cli::gpu_device_from_argv(argv.clone()),
                         live_insertion: crate::cli::live_insertion_from_argv(argv),
                     },
                 );
@@ -840,6 +843,9 @@ pub fn run(cli_args: CliArgs) {
                     crate::live_insertion::SessionStartOverrides {
                         lookahead: crate::cli::lookahead_from_argv(argv.clone()),
                         model_id: crate::cli::model_from_argv(argv.clone()),
+                        microphone: crate::cli::microphone_from_argv(argv.clone()),
+                        accelerator: crate::cli::accelerator_from_argv(argv.clone()),
+                        gpu_device: crate::cli::gpu_device_from_argv(argv.clone()),
                         live_insertion: crate::cli::live_insertion_from_argv(argv),
                     },
                 );
@@ -974,6 +980,9 @@ pub fn run(cli_args: CliArgs) {
                     crate::live_insertion::SessionStartOverrides {
                         lookahead: cli_args.lookahead,
                         model_id: cli_args.model.clone(),
+                        microphone: cli_args.microphone.clone(),
+                        accelerator: cli_args.accelerator.clone(),
+                        gpu_device: cli_args.gpu_device.clone(),
                         live_insertion: cli_args.live_insertion,
                     },
                 );
@@ -985,6 +994,9 @@ pub fn run(cli_args: CliArgs) {
                     crate::live_insertion::SessionStartOverrides {
                         lookahead: cli_args.lookahead,
                         model_id: cli_args.model.clone(),
+                        microphone: cli_args.microphone.clone(),
+                        accelerator: cli_args.accelerator.clone(),
+                        gpu_device: cli_args.gpu_device.clone(),
                         live_insertion: cli_args.live_insertion,
                     },
                 );

@@ -1,11 +1,11 @@
+use crate::audio_toolkit::{
+    apply_custom_words, detect_output_language, normalize_transcription_output,
+    remove_filler_words, OutputLanguageEvidence,
+};
 use crate::clipboard::type_live_insertion_text;
 use crate::live_insertion::{
     lookahead_for_plain_dictation_start, should_feed_silence_to_stream, LiveInsertionCommand,
     LiveInsertionLookahead, LiveInsertionOptions, LiveInsertionPolicy, LiveLookahead,
-};
-use crate::audio_toolkit::{
-    apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, OutputLanguageEvidence,
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
@@ -207,7 +207,6 @@ impl StreamRouter {
     }
 }
 
-
 fn stream_options_for_live_lookahead(
     live_insertion_active: bool,
     model: &Model,
@@ -217,7 +216,10 @@ fn stream_options_for_live_lookahead(
     let lookahead = lookahead_for_plain_dictation_start(
         live_insertion_active,
         model.accepts_ext(ExtSlot::Stream, TRANSCRIBE_EXT_KIND_PARAKEET_STREAM),
-        model.accepts_ext(ExtSlot::Stream, TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM),
+        model.accepts_ext(
+            ExtSlot::Stream,
+            TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM,
+        ),
         settings_preset,
         override_preset,
     );
@@ -241,7 +243,6 @@ fn stream_options_for_live_lookahead(
         },
     }
 }
-
 
 enum LoadedEngine {
     /// Whisper-family models (whisper, breeze-asr, custom .bin/.gguf) via
@@ -641,9 +642,7 @@ impl TranscriptionManager {
                         // utilization (see `nvidia_device_gate`); otherwise the
                         // model loads on CPU.
                         let (backend, device) = match device {
-                            Some(device) if !nvidia_device_gate(&device) => {
-                                (Backend::Cpu, None)
-                            }
+                            Some(device) if !nvidia_device_gate(&device) => (Backend::Cpu, None),
                             device => {
                                 let backend = if device.is_some() {
                                     Backend::Auto
@@ -660,12 +659,38 @@ impl TranscriptionManager {
                     .as_ref()
                     .map(transcribe_device_label)
                     .unwrap_or_else(|| "automatic".to_string());
+                let retry_cpu_on_gpu_error = device_index.is_none() && device.is_some();
                 let model_options = ModelOptions { backend, device };
-                let model = Model::load_with(&model_path, &model_options).map_err(|e| {
-                    let error_msg = format!("Failed to load whisper model {}: {}", model_id, e);
-                    emit_loading_failed(&error_msg);
-                    anyhow::anyhow!(error_msg)
-                })?;
+                let model = match Model::load_with(&model_path, &model_options) {
+                    Ok(model) => model,
+                    Err(gpu_error) if retry_cpu_on_gpu_error => {
+                        warn!(
+                            "Failed to load whisper model '{}' on exact GPU '{}': {}; \
+                             retrying strict CPU",
+                            model_id, requested_device, gpu_error
+                        );
+                        Model::load_with(
+                            &model_path,
+                            &ModelOptions {
+                                backend: Backend::Cpu,
+                                device: None,
+                            },
+                        )
+                        .map_err(|cpu_error| {
+                            let error_msg = format!(
+                                "Failed to load whisper model {} on GPU ({}) and CPU: {}",
+                                model_id, gpu_error, cpu_error
+                            );
+                            emit_loading_failed(&error_msg);
+                            anyhow::anyhow!(error_msg)
+                        })?
+                    }
+                    Err(e) => {
+                        let error_msg = format!("Failed to load whisper model {}: {}", model_id, e);
+                        emit_loading_failed(&error_msg);
+                        return Err(anyhow::anyhow!(error_msg));
+                    }
+                };
                 // The bound backend may differ from the request (e.g. CPU
                 // fallback under Auto); log what actually loaded.
                 let bound_backend = model.backend();
@@ -1248,7 +1273,11 @@ impl TranscriptionManager {
             &finalized.supported_languages,
         );
 
-        self.maybe_unload_immediately("streaming transcription");
+        // An empty result makes the caller fall back to batch transcription,
+        // which needs the engine; the batch path unloads it itself.
+        if !filtered.trim().is_empty() {
+            self.maybe_unload_immediately("streaming transcription");
+        }
         Ok(Some(filtered))
     }
 
@@ -1269,8 +1298,7 @@ impl TranscriptionManager {
         model_streams: bool,
         options: LiveInsertionOptions,
     ) {
-        let (policy, commands) =
-            LiveInsertionPolicy::start(live_requested, model_streams, options);
+        let (policy, commands) = LiveInsertionPolicy::start(live_requested, model_streams, options);
         if commands
             .iter()
             .any(|c| matches!(c, LiveInsertionCommand::Inactive))
@@ -2266,17 +2294,14 @@ fn nvidia_device_gate(device: &transcribe_cpp::Device) -> bool {
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
         let mut fields = line.splitn(3, ',');
-        let (Some(gpu_name), Some(free), Some(util)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
+        let (Some(gpu_name), Some(free), Some(util)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
-        let (Ok(free_mb), Ok(utilization)) = (
-            free.trim().parse::<u64>(),
-            util.trim().parse::<u32>(),
-        ) else {
+        let (Ok(free_mb), Ok(utilization)) =
+            (free.trim().parse::<u64>(), util.trim().parse::<u32>())
+        else {
             continue;
         };
         if !gpu_name.trim().eq_ignore_ascii_case(name) {
@@ -2726,7 +2751,6 @@ impl Drop for TranscriptionManager {
         }
     }
 }
-
 
 fn queue_live_type_on_main_thread(app: &AppHandle, text: String) {
     let app_clone = app.clone();

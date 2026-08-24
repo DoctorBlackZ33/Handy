@@ -1,11 +1,11 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
+use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
 use crate::clipboard::{
     auto_submit_after_insert, copy_transcript_to_clipboard, type_live_insertion_text,
 };
 use crate::live_insertion::{LiveInsertionCommand, LiveInsertionOptions, SessionLookaheadOverride};
-use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
@@ -13,7 +13,7 @@ use crate::managers::transcription::StreamWorkKind;
 use crate::managers::transcription::TranscriptionManager;
 use crate::settings::{
     get_settings, write_settings, AppSettings, ClipboardHandling, OverlayStyle,
-    APPLE_INTELLIGENCE_PROVIDER_ID,
+    TranscribeAcceleratorSetting, APPLE_INTELLIGENCE_PROVIDER_ID,
 };
 use crate::shortcut;
 use crate::tray::{change_tray_icon, TrayIconState};
@@ -506,6 +506,41 @@ impl ShortcutAction for TranscribeAction {
                 }
             }
         }
+        if let Some(microphone) = &session_overrides.microphone {
+            let mut settings = get_settings(app);
+            settings.selected_microphone = if microphone == "default" {
+                None
+            } else {
+                Some(microphone.clone())
+            };
+            write_settings(app, settings);
+        }
+        if session_overrides.accelerator.is_some() || session_overrides.gpu_device.is_some() {
+            let mut settings = get_settings(app);
+            if let Some(accelerator) = &session_overrides.accelerator {
+                settings.transcribe_accelerator = match accelerator.as_str() {
+                    "cpu" => TranscribeAcceleratorSetting::Cpu,
+                    "gpu" => TranscribeAcceleratorSetting::Gpu,
+                    "auto" => TranscribeAcceleratorSetting::Auto,
+                    other => {
+                        warn!(
+                            "CLI --accelerator: unknown value '{other}'; keeping current setting"
+                        );
+                        settings.transcribe_accelerator
+                    }
+                };
+            }
+            if let Some(device) = &session_overrides.gpu_device {
+                settings.transcribe_gpu_device = if device.is_empty() || device == "none" {
+                    None
+                } else {
+                    Some(device.clone())
+                };
+            }
+            write_settings(app, settings);
+            app.state::<Arc<TranscriptionManager>>()
+                .reload_model_on_next_use();
+        }
 
         // Load model in the background
         let tm = app.state::<Arc<TranscriptionManager>>();
@@ -586,7 +621,11 @@ impl ShortcutAction for TranscribeAction {
             }
         }
         if model_supports_streaming {
-            tm.start_stream(live_insertion_active, settings.live_insertion_lookahead, lookahead_override);
+            tm.start_stream(
+                live_insertion_active,
+                settings.live_insertion_lookahead,
+                lookahead_override,
+            );
         }
         // Live Insertion is Plain Dictation only. Post-process stays Batch Insertion.
         if live_insertion_requested {
