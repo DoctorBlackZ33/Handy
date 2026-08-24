@@ -718,6 +718,7 @@ fn run_consumer(
     let mut first_chunk_logged = false;
     let mut awaiting_first_captured_chunk: Option<Instant> = None;
     let mut capture_ready_tx: Option<mpsc::Sender<()>> = None;
+    let mut raw_level_frames = 0usize;
 
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
@@ -824,6 +825,7 @@ fn run_consumer(
                     vad_policy = policy;
                     processed_samples.clear();
                     recording = true;
+                    raw_level_frames = 0;
                     visualizer.reset();
                     frame_resampler.reset();
                     // Reconfigure the single VAD engine for this session's policy
@@ -921,6 +923,21 @@ fn run_consumer(
             // EndOfStream, or the chunk was consumed by a Stop above.
             _ => continue,
         };
+        if recording {
+            raw_level_frames += 1;
+            if raw_level_frames % 40 == 0 {
+                let sum_sq = raw
+                    .iter()
+                    .map(|sample| f64::from(*sample) * f64::from(*sample))
+                    .sum::<f64>();
+                let peak = raw.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+                let rms = (sum_sq / raw.len().max(1) as f64).sqrt();
+                log::debug!(
+                    "capture raw level: rms={rms:.6} peak={peak:.6} samples={}",
+                    raw.len()
+                );
+            }
+        }
 
         let chunk_ms = raw.len() as f64 * 1000.0 / in_sample_rate as f64;
         if !first_chunk_logged {
