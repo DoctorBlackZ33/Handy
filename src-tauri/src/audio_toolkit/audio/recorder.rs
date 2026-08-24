@@ -1,6 +1,5 @@
 use std::{
-    io::{Error, Read},
-    process::{Command, Stdio},
+    io::Error,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -207,34 +206,8 @@ impl AudioRecorder {
         let selected_channel = self.selected_channel;
         let config_cache = Arc::clone(&self.config_cache);
         let stream_error = Arc::clone(&self.stream_error);
-        #[cfg(target_os = "linux")]
-        let use_native_pipewire = {
-            let name = device.name().unwrap_or_default();
-            (name == "default" || name == "pipewire")
-                && Command::new("pw-record").arg("--version").output().is_ok()
-        };
-        #[cfg(target_os = "linux")]
-        let native_pipewire_target =
-            std::env::var("HANDY_PIPEWIRE_NODE").unwrap_or_else(|_| "-1".to_string());
 
         let worker = std::thread::spawn(move || {
-            #[cfg(target_os = "linux")]
-            if use_native_pipewire {
-                run_native_pipewire_worker(
-                    native_pipewire_target,
-                    sample_tx,
-                    sample_rx,
-                    cmd_rx,
-                    init_tx,
-                    vad,
-                    level_cb,
-                    audio_cb,
-                    noise_cb,
-                    stream_every_frame,
-                );
-                return;
-            }
-
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_flag_for_stream = stop_flag.clone();
             let init_result = (|| -> Result<(cpal::Stream, u32), String> {
@@ -556,15 +529,7 @@ impl AudioRecorder {
         let default_config = device.default_input_config()?;
         let target_rate = default_config.sample_rate();
 
-        // The ALSA PipeWire PCM advertises F32, but its F32 callback path can
-        // deliver zero-valued samples on this host while the native S16 path
-        // carries the microphone signal. Prefer I16 for the PipeWire-backed
-        // "default" and "pipewire" devices; cpal converts it to f32 in
-        // build_stream.
-        let prefer_i16_pipewire = device
-            .name()
-            .map(|name| name == "pipewire" || name == "default")
-            .unwrap_or(false);
+        // Try to find the best sample format at the device's default rate
         let supported_configs = match device.supported_input_configs() {
             Ok(configs) => configs,
             Err(e) => {
@@ -578,27 +543,15 @@ impl AudioRecorder {
             if config_range.min_sample_rate() <= target_rate
                 && config_range.max_sample_rate() >= target_rate
             {
-                match &best_config {
+                match best_config {
                     None => best_config = Some(config_range),
-                    Some(current) => {
-                        let score = |fmt: cpal::SampleFormat| {
-                            if prefer_i16_pipewire {
-                                // PipeWire's ALSA PCM is natively S16.
-                                match fmt {
-                                    cpal::SampleFormat::I16 => 4,
-                                    cpal::SampleFormat::F32 => 3,
-                                    cpal::SampleFormat::I32 => 2,
-                                    _ => 1,
-                                }
-                            } else {
-                                // Prioritize F32 > I16 > I32 > others.
-                                match fmt {
-                                    cpal::SampleFormat::F32 => 4,
-                                    cpal::SampleFormat::I16 => 3,
-                                    cpal::SampleFormat::I32 => 2,
-                                    _ => 1,
-                                }
-                            }
+                    Some(ref current) => {
+                        // Prioritize F32 > I16 > I32 > others
+                        let score = |fmt: cpal::SampleFormat| match fmt {
+                            cpal::SampleFormat::F32 => 4,
+                            cpal::SampleFormat::I16 => 3,
+                            cpal::SampleFormat::I32 => 2,
+                            _ => 1,
                         };
 
                         if score(config_range.sample_format()) > score(current.sample_format()) {
@@ -607,14 +560,6 @@ impl AudioRecorder {
                     }
                 }
             }
-        }
-
-        if prefer_i16_pipewire
-            && best_config
-                .as_ref()
-                .is_some_and(|config| config.sample_format() == cpal::SampleFormat::I16)
-        {
-            log::debug!("Using I16 capture config for ALSA PipeWire device");
         }
 
         if let Some(config) = best_config {
@@ -743,109 +688,6 @@ mod tests {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run_native_pipewire_worker(
-    target: String,
-    sample_tx: mpsc::Sender<AudioChunk>,
-    sample_rx: mpsc::Receiver<AudioChunk>,
-    cmd_rx: mpsc::Receiver<Cmd>,
-    init_tx: mpsc::SyncSender<Result<(), String>>,
-    vad: Option<VadConfig>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
-    audio_cb: Option<AudioFrameCallback>,
-    noise_cb: Option<AudioFrameCallback>,
-    stream_every_frame: Option<Arc<AtomicBool>>,
-) {
-    let target = std::env::var("HANDY_PIPEWIRE_TARGET")
-        .or_else(|_| std::env::var("HANDY_PIPEWIRE_NODE"))
-        .unwrap_or(target);
-    log::info!("Using native PipeWire capture target {target}");
-    let mut child = match Command::new("pw-record")
-        .args([
-            "--target",
-            target.as_str(),
-            "--rate",
-            "16000",
-            "--channels",
-            "1",
-            "--format",
-            "s16",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = init_tx.send(Err(format!("Failed to start pw-record: {error}")));
-            return;
-        }
-    };
-
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = init_tx.send(Err("pw-record did not expose stdout".to_string()));
-        let _ = child.kill();
-        let _ = child.wait();
-        return;
-    };
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let reader_stop = Arc::clone(&stop_flag);
-    let reader_tx = sample_tx;
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::with_capacity(8192);
-        let mut chunk = [0u8; 4096];
-        loop {
-            if reader_stop.load(Ordering::Relaxed) {
-                break;
-            }
-            match stdout.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(read) => {
-                    bytes.extend_from_slice(&chunk[..read]);
-                    let usable = bytes.len() & !1;
-                    if usable == 0 {
-                        continue;
-                    }
-                    let samples = bytes[..usable]
-                        .chunks_exact(2)
-                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
-                        .collect::<Vec<_>>();
-                    bytes.drain(..usable);
-                    if reader_tx.send(AudioChunk::Samples(samples)).is_err() {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    log::warn!("pw-record capture read failed: {error}");
-                    break;
-                }
-            }
-        }
-        let _ = reader_tx.send(AudioChunk::EndOfStream);
-    });
-
-    let _ = init_tx.send(Ok(()));
-    run_consumer(
-        16_000,
-        vad,
-        sample_rx,
-        cmd_rx,
-        level_cb,
-        audio_cb,
-        noise_cb,
-        stream_every_frame,
-        Arc::clone(&stop_flag),
-        Instant::now(),
-    );
-
-    stop_flag.store(true, Ordering::Relaxed);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = reader.join();
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_consumer(
     in_sample_rate: u32,
@@ -876,7 +718,6 @@ fn run_consumer(
     let mut first_chunk_logged = false;
     let mut awaiting_first_captured_chunk: Option<Instant> = None;
     let mut capture_ready_tx: Option<mpsc::Sender<()>> = None;
-    let mut raw_level_frames = 0usize;
 
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
@@ -983,7 +824,6 @@ fn run_consumer(
                     vad_policy = policy;
                     processed_samples.clear();
                     recording = true;
-                    raw_level_frames = 0;
                     visualizer.reset();
                     frame_resampler.reset();
                     // Reconfigure the single VAD engine for this session's policy
@@ -1081,21 +921,6 @@ fn run_consumer(
             // EndOfStream, or the chunk was consumed by a Stop above.
             _ => continue,
         };
-        if recording {
-            raw_level_frames += 1;
-            if raw_level_frames % 40 == 0 {
-                let sum_sq = raw
-                    .iter()
-                    .map(|sample| f64::from(*sample) * f64::from(*sample))
-                    .sum::<f64>();
-                let peak = raw.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
-                let rms = (sum_sq / raw.len().max(1) as f64).sqrt();
-                log::debug!(
-                    "capture raw level: rms={rms:.6} peak={peak:.6} samples={}",
-                    raw.len()
-                );
-            }
-        }
 
         let chunk_ms = raw.len() as f64 * 1000.0 / in_sample_rate as f64;
         if !first_chunk_logged {
