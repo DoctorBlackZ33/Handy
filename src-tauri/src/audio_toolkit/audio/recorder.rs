@@ -1,5 +1,6 @@
 use std::{
-    io::Error,
+    io::{Error, Read},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex,
@@ -206,8 +207,34 @@ impl AudioRecorder {
         let selected_channel = self.selected_channel;
         let config_cache = Arc::clone(&self.config_cache);
         let stream_error = Arc::clone(&self.stream_error);
+        #[cfg(target_os = "linux")]
+        let use_native_pipewire = {
+            let name = device.name().unwrap_or_default();
+            (name == "default" || name == "pipewire")
+                && Command::new("pw-record").arg("--version").output().is_ok()
+        };
+        #[cfg(target_os = "linux")]
+        let native_pipewire_target =
+            std::env::var("HANDY_PIPEWIRE_NODE").unwrap_or_else(|_| "-1".to_string());
 
         let worker = std::thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            if use_native_pipewire {
+                run_native_pipewire_worker(
+                    native_pipewire_target,
+                    sample_tx,
+                    sample_rx,
+                    cmd_rx,
+                    init_tx,
+                    vad,
+                    level_cb,
+                    audio_cb,
+                    noise_cb,
+                    stream_every_frame,
+                );
+                return;
+            }
+
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_flag_for_stream = stop_flag.clone();
             let init_result = (|| -> Result<(cpal::Stream, u32), String> {
@@ -714,6 +741,105 @@ mod tests {
         assert!(!is_no_input_device_error("permission denied"));
         assert!(!is_no_input_device_error("device not found"));
     }
+}
+
+#[cfg(target_os = "linux")]
+fn run_native_pipewire_worker(
+    target: String,
+    sample_tx: mpsc::Sender<AudioChunk>,
+    sample_rx: mpsc::Receiver<AudioChunk>,
+    cmd_rx: mpsc::Receiver<Cmd>,
+    init_tx: mpsc::SyncSender<Result<(), String>>,
+    vad: Option<VadConfig>,
+    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    audio_cb: Option<AudioFrameCallback>,
+    noise_cb: Option<AudioFrameCallback>,
+    stream_every_frame: Option<Arc<AtomicBool>>,
+) {
+    let mut child = match Command::new("pw-record")
+        .args([
+            "--target",
+            target.as_str(),
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = init_tx.send(Err(format!("Failed to start pw-record: {error}")));
+            return;
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = init_tx.send(Err("pw-record did not expose stdout".to_string()));
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    };
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_tx = sample_tx;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 4096];
+        loop {
+            if reader_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&chunk[..read]);
+                    let usable = bytes.len() & !1;
+                    if usable == 0 {
+                        continue;
+                    }
+                    let samples = bytes[..usable]
+                        .chunks_exact(2)
+                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+                        .collect::<Vec<_>>();
+                    bytes.drain(..usable);
+                    if reader_tx.send(AudioChunk::Samples(samples)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    log::warn!("pw-record capture read failed: {error}");
+                    break;
+                }
+            }
+        }
+        let _ = reader_tx.send(AudioChunk::EndOfStream);
+    });
+
+    let _ = init_tx.send(Ok(()));
+    run_consumer(
+        16_000,
+        vad,
+        sample_rx,
+        cmd_rx,
+        level_cb,
+        audio_cb,
+        noise_cb,
+        stream_every_frame,
+        Arc::clone(&stop_flag),
+        Instant::now(),
+    );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = reader.join();
 }
 
 #[allow(clippy::too_many_arguments)]
