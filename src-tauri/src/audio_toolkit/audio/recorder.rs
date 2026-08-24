@@ -756,6 +756,7 @@ fn run_native_pipewire_worker(
     noise_cb: Option<AudioFrameCallback>,
     stream_every_frame: Option<Arc<AtomicBool>>,
 ) {
+    log::info!("Using native PipeWire capture target {target}");
     let mut child = match Command::new("pw-record")
         .args([
             "--target",
