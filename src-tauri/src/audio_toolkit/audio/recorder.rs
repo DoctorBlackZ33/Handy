@@ -531,11 +531,12 @@ impl AudioRecorder {
 
         // The ALSA PipeWire PCM advertises F32, but its F32 callback path can
         // deliver zero-valued samples on this host while the native S16 path
-        // carries the microphone signal. Prefer I16 for this virtual device;
-        // cpal converts it to f32 in build_stream.
+        // carries the microphone signal. Prefer I16 for the PipeWire-backed
+        // "default" and "pipewire" devices; cpal converts it to f32 in
+        // build_stream.
         let prefer_i16_pipewire = device
             .name()
-            .map(|name| name == "pipewire")
+            .map(|name| name == "pipewire" || name == "default")
             .unwrap_or(false);
         let supported_configs = match device.supported_input_configs() {
             Ok(configs) => configs,
